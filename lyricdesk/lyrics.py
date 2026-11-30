@@ -9,6 +9,7 @@ import json
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,10 +43,12 @@ LRCLIB_URL = "https://lrclib.net/api"
 NE_HEADERS = {"User-Agent": UA, "Referer": "https://music.163.com/"}
 KG_HEADERS = {"User-Agent": UA, "Referer": "https://www.kugou.com/"}
 
-MISS_TTL = 900.0
+MISS_TTL = 60.0
 # 7：区分真实字级与普通 LRC 估算字级，避免选源误判
 CACHE_VERSION = 7
-TIMEOUT = 8.0
+TIMEOUT = 3.0
+# 行级歌词到手后，逐字增强最多再等这么久；超时不影响已经取得的正文。
+ENHANCEMENT_BUDGET = 7.5
 
 _SESSION = requests.Session()
 _SESSION.headers.update(QQ_HEADERS)
@@ -486,7 +489,7 @@ def search_lrclib(title: str, artist: str, duration: float) -> str | None:
                 "duration": round(duration),
             },
             headers=headers,
-            timeout=6.0,
+            timeout=TIMEOUT,
         )
         if response.status_code == 200:
             synced = response.json().get("syncedLyrics")
@@ -499,7 +502,7 @@ def search_lrclib(title: str, artist: str, duration: float) -> str | None:
             f"{LRCLIB_URL}/search",
             params={"track_name": f"{title} {artist}".strip()},
             headers=headers,
-            timeout=6.0,
+            timeout=TIMEOUT,
         )
         if response.status_code != 200:
             return None
@@ -1122,44 +1125,94 @@ def fetch(
             return Lyrics(lines=[], source="", title=title, artist=artist)
 
     def best_of(key: str, search) -> tuple[float, str, dict] | None:
-        """在这个曲库里搜一遍，返回分数最高的候选。"""
-        candidates: list[dict] = []
-        for query in queries:
+        """并发试两个关键词；遇到 HTTP 错误立即放弃该曲库。"""
+        workers = min(2, len(queries))
+        executor = ThreadPoolExecutor(
+            max_workers=max(1, workers), thread_name_prefix=f"lyric-{key}"
+        )
+        futures = {
+            executor.submit(search, query): query
+            for query in queries
+        }
+        try:
+            primary = next(iter(futures))
             try:
-                candidates = search(query)
+                candidates = primary.result()
+            except requests.HTTPError:
+                return None
             except Exception:  # noqa: BLE001
                 candidates = []
             if candidates:
-                break
-        if not candidates:
+                local: tuple[float, str, dict] | None = None
+                for candidate in candidates:
+                    score = score_candidate(candidate, title, artist, duration)
+                    if local is None or score > local[0]:
+                        local = (score, key, candidate)
+                return local
+
+            # 优先关键词为空或失败时，另一个已并发启动的关键词就是兜底。
+            for future in futures:
+                if future is primary:
+                    continue
+                try:
+                    candidates = future.result()
+                except requests.HTTPError:
+                    return None
+                except Exception:  # noqa: BLE001
+                    continue
+                if not candidates:
+                    continue
+                local: tuple[float, str, dict] | None = None
+                for candidate in candidates:
+                    score = score_candidate(candidate, title, artist, duration)
+                    if local is None or score > local[0]:
+                        local = (score, key, candidate)
+                return local
             return None
-        local: tuple[float, str, dict] | None = None
-        for candidate in candidates:
-            score = score_candidate(candidate, title, artist, duration)
-            if local is None or score > local[0]:
-                local = (score, key, candidate)
-        return local
+        finally:
+            for future in futures:
+                future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
 
     pool: list[tuple[float, str, dict]] = []
-    for key, _label, search, _resolver in providers:
-        local = best_of(key, search)
-        if local is None:
-            continue
-        score, _entry_key, candidate = local
-        if score <= 0.0:
-            _lyric_log(
-                f"被拒 provider={key} title={candidate.get('title')!r} "
-                f"duration={float(candidate.get('duration') or 0):.1f} "
-                f"reason=时长比例超过 8%"
-            )
-            continue
-        pool.append(local)
-        # 标题、歌手和时长都几乎完全一致时直接采用该平台；只有分数不够
-        # 才有必要多查一家做正文交叉校验，避免每首歌都发出三次请求。
-        if score >= 0.98:
-            break
-        if len(pool) >= 2:
-            break
+    attempted: set[str] = set()
+    executor = ThreadPoolExecutor(
+        max_workers=max(1, min(3, len(providers))),
+        thread_name_prefix="lyric-provider",
+    )
+    futures = {
+        executor.submit(best_of, key, search): key
+        for key, _label, search, _resolver in providers
+    }
+    try:
+        for future in as_completed(futures):
+            key = futures[future]
+            attempted.add(key)
+            try:
+                local = future.result()
+            except Exception:  # noqa: BLE001
+                continue
+            if local is None:
+                continue
+            score, _entry_key, candidate = local
+            if score <= 0.0:
+                _lyric_log(
+                    f"被拒 provider={key} title={candidate.get('title')!r} "
+                    f"duration={float(candidate.get('duration') or 0):.1f} "
+                    f"reason=时长比例超过 8%"
+                )
+                continue
+            pool.append(local)
+            # 标题、歌手和时长都几乎完全一致时直接采用该平台；其余源
+            # 会留在后台跑完本轮，不阻塞当前取词。
+            if score >= 0.98:
+                break
+            if len(pool) >= 2:
+                break
+    finally:
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
 
     pool.sort(key=lambda item: -item[0])
     # 分数太低的直接不要，宁可不显示
@@ -1184,23 +1237,23 @@ def fetch(
         if best_effort is None or weight > best_effort[0]:
             best_effort = (weight, lyrics)
 
-    # 走到这儿说明找到的歌词覆盖不全 —— 回头把刚才没搜过的源也试一遍
-    searched = {key for _score, key, _candidate in pool}
-    for key, _label, search, _resolver in providers:
-        if key in searched:
-            continue
-        local = best_of(key, search)
-        if local is None or local[0] < MIN_MATCH:
-            continue
-        outcome = _try_candidate(local, title, artist, duration)
-        if outcome is None:
-            continue
-        weight, lyrics = outcome
-        if _coverage(lyrics.lines, duration) >= MIN_COVERAGE:
-            outcomes.append((weight, lyrics))
-            continue
-        if best_effort is None or weight > best_effort[0]:
-            best_effort = (weight, lyrics)
+    # 只有当前候选覆盖不全时才回头试没跑完的源，避免正常命中后继续串行等待。
+    if not outcomes:
+        for key, _label, search, _resolver in providers:
+            if key in attempted:
+                continue
+            local = best_of(key, search)
+            if local is None or local[0] < MIN_MATCH:
+                continue
+            outcome = _try_candidate(local, title, artist, duration)
+            if outcome is None:
+                continue
+            weight, lyrics = outcome
+            if _coverage(lyrics.lines, duration) >= MIN_COVERAGE:
+                outcomes.append((weight, lyrics))
+                continue
+            if best_effort is None or weight > best_effort[0]:
+                best_effort = (weight, lyrics)
 
     chosen = _select_document(outcomes, duration)
     if chosen is not None:
@@ -1301,6 +1354,7 @@ def fetch_enhanced(
 
     ID 和逐字源都只认公开接口；任一环节失败都不影响行级歌词。
     """
+    started = time.monotonic()
     from . import amll
     from . import netease_yrc
     from .lyricdoc import validate
@@ -1349,34 +1403,32 @@ def fetch_enhanced(
         except Exception:  # noqa: BLE001
             pass
 
-    if prefer == "kugou" and not (
-        base_result is not None and base_result.real_word_lines
-    ):
-        try:
-            doc = kugou_source.fetch_doc(
-                cleaned_title,
-                cleaned_artist,
-                duration,
-                track_key or f"{cleaned_title}|{cleaned_artist}",
-            )
-            if doc is not None and validate(doc, duration)[0]:
-                kugou_result = _lyrics_from_doc(
-                    doc,
-                    cleaned_title,
-                    cleaned_artist,
-                    actual_duration,
-                    track_key,
-                    1.0,
-                )
-                if base_result is None:
-                    base_result = kugou_result
-                real_candidates.append(kugou_result)
-        except Exception:  # noqa: BLE001
-            pass
+    krc_executor: ThreadPoolExecutor | None = None
+    krc_future = None
+    if not (base_result is not None and base_result.real_word_lines):
+        krc_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="lyric-krc"
+        )
+        krc_future = krc_executor.submit(
+            kugou_source.fetch_doc,
+            cleaned_title,
+            cleaned_artist,
+            duration,
+            track_key or f"{cleaned_title}|{cleaned_artist}",
+        )
+
+    def stop_krc() -> None:
+        if krc_executor is not None:
+            krc_executor.shutdown(wait=False, cancel_futures=True)
 
     if base_result is None:
-        base_result = fetch(title, artist, duration, prefer)
+        try:
+            base_result = fetch(title, artist, duration, prefer)
+        except Exception:
+            stop_krc()
+            raise
         if variant and not base_result.lines:
+            stop_krc()
             _lyric_log(
                 f"被拒 title={title!r} reason=变速/remix 未取得同平台版本歌词"
             )
@@ -1428,15 +1480,14 @@ def fetch_enhanced(
         except Exception:  # noqa: BLE001
             pass
 
-    if not real_candidates:
-        # 有行级歌词但只有估算字级时，再用严格三重匹配的 KRC 增强。
+    if not real_candidates and krc_future is not None:
+        # 有行级歌词但只有估算字级时，取回与主搜索并行加载的 KRC。
         try:
-            doc = kugou_source.fetch_doc(
-                cleaned_title,
-                cleaned_artist,
-                actual_duration,
-                track_key or f"{cleaned_title}|{cleaned_artist}",
+            remaining = max(
+                0.05,
+                ENHANCEMENT_BUDGET - (time.monotonic() - started),
             )
+            doc = krc_future.result(timeout=remaining)
             if doc is not None and validate(doc, actual_duration)[0]:
                 enhanced = _lyrics_from_doc(
                     doc,
@@ -1447,16 +1498,30 @@ def fetch_enhanced(
                     max(float(base_result.match_score), 0.9),
                 )
                 real_candidates.append(enhanced)
+        except TimeoutError:
+            _lyric_log(
+                f"逐字增强超时 title={cleaned_title!r} "
+                f"budget={ENHANCEMENT_BUDGET:.1f}s reason=保留已取得行级歌词"
+            )
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            stop_krc()
+    elif krc_executor is not None:
+        stop_krc()
 
     if (not real_candidates or not base_result.real_word_lines) and cleaned_artist:
         # AMLL 是人工逐词打轴。标题和至少一位歌手必须严格相等；
         # 播放器原生 ID 只在自己对应的平台信任。
         platform = {"netease": "ncm", "qq": "qq"}.get(prefer, "ncm")
         trusted_id = bool(song_id and prefer in ("netease", "qq"))
-        try:
-            doc = amll.fetch_doc(
+        remaining = ENHANCEMENT_BUDGET - (time.monotonic() - started)
+        if remaining > 0.05:
+            amll_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lyric-amll"
+            )
+            amll_future = amll_executor.submit(
+                amll.fetch_doc,
                 platform,
                 cleaned_title,
                 cleaned_artist,
@@ -1465,19 +1530,28 @@ def fetch_enhanced(
                 known_id=song_id,
                 trusted_id=trusted_id,
             )
-            if doc is not None and validate(doc, actual_duration)[0]:
-                amll_result = _lyrics_from_doc(
-                    doc,
-                    cleaned_title,
-                    cleaned_artist,
-                    actual_duration,
-                    track_key,
-                    0.97,
+            try:
+                doc = amll_future.result(timeout=remaining)
+                if doc is not None and validate(doc, actual_duration)[0]:
+                    amll_result = _lyrics_from_doc(
+                        doc,
+                        cleaned_title,
+                        cleaned_artist,
+                        actual_duration,
+                        track_key,
+                        0.97,
+                    )
+                    if amll_result.real_word_lines:
+                        real_candidates.append(amll_result)
+            except TimeoutError:
+                _lyric_log(
+                    f"AMLL增强超时 title={cleaned_title!r} "
+                    f"budget={ENHANCEMENT_BUDGET:.1f}s reason=保留已取得歌词"
                 )
-                if amll_result.real_word_lines:
-                    real_candidates.append(amll_result)
-        except Exception:  # noqa: BLE001
-            pass
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                amll_executor.shutdown(wait=False, cancel_futures=True)
 
     chosen = _select_real_word_source(real_candidates, actual_duration)
     if chosen is not None:

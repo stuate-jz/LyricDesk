@@ -23,7 +23,7 @@ UA = {
 CATALOG_URL = "http://mobilecdn.kugou.com/api/v3/search/song"
 SEARCH_URL = "https://krcs.kugou.com/search"
 DOWNLOAD_URL = "https://lyrics.kugou.com/download"
-TIMEOUT = 10
+TIMEOUT = 3
 
 XOR_KEY = bytes(
     [

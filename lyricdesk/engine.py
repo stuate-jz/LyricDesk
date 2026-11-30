@@ -11,6 +11,7 @@ from .config import Settings
 from .bili_client import BiliBridge
 from .bili_launcher import BiliWatcher
 from .lyrics import (
+    MISS_TTL,
     Lyrics,
     _lyric_log,
     _lyric_log_fetch,
@@ -271,7 +272,10 @@ class Engine(QObject):
             if cached.lines:
                 return
             if cached.source == "miss":
-                return
+                _lyric_log(
+                    f"miss缓存继续刷新 track={track.key} "
+                    f"ttl={MISS_TTL:.0f}s"
+                )
         else:
             self._lyrics = None
             self.lyricsChanged.emit(None)
@@ -297,7 +301,11 @@ class Engine(QObject):
         if self._fetch_key != key or self._fetch_started <= 0:
             return
         lyrics = self._lyrics
-        if lyrics is not None and lyrics.track_key == key:
+        if (
+            lyrics is not None
+            and lyrics.track_key == key
+            and lyrics.lines
+        ):
             self._fetch_retry = 0
             return
         elapsed = time.monotonic() - self._fetch_started
@@ -422,18 +430,31 @@ class Engine(QObject):
                     lock=lock,
                 )
                 elapsed = time.monotonic() - started
-                if elapsed > self.FETCH_DEADLINE_SECONDS:
+                if (
+                    not result.lines
+                    and elapsed > self.FETCH_DEADLINE_SECONDS
+                ):
                     _lyric_log_fetch(
                         "超时",
                         track_key or key,
                         elapsed=elapsed,
                         detail=(
                             f"deadline={self.FETCH_DEADLINE_SECONDS:.2f}s "
-                            "result=discard"
+                            "result=miss"
                         ),
                     )
                     result = Lyrics(
                         lines=[], source="miss", title=title, artist=artist
+                    )
+                elif elapsed > self.FETCH_DEADLINE_SECONDS:
+                    _lyric_log_fetch(
+                        "慢但有效",
+                        track_key or key,
+                        elapsed=elapsed,
+                        detail=(
+                            f"deadline={self.FETCH_DEADLINE_SECONDS:.2f}s "
+                            f"lines={len(result.lines)}"
+                        ),
                     )
                 elif result.lines:
                     _lyric_log_fetch(
@@ -475,8 +496,16 @@ class Engine(QObject):
         # 线程安全：Signal 会自动排队到主线程
         self._lyrics = result
         if complete:
-            self._fetch_started = 0.0
-            self._fetch_key = ""
+            if result.lines:
+                self._fetch_started = 0.0
+                self._fetch_key = ""
+                self._fetch_retry = 0
+            elif result.source == "miss" and self._fetch_retry < 3:
+                # 空结果也保留看门狗窗口；三次重试用尽后才停止自动重试。
+                self._fetch_started = time.monotonic()
+                self._fetch_key = result.track_key
+            else:
+                self._fetch_started = 0.0
         self.lyricsChanged.emit(result)
 
     def reload(self) -> None:
