@@ -41,6 +41,9 @@ class LyricDoc:
     provider: str
     track_key: str
     has_words: bool = False
+    # 由发现该文档的歌词源写入。统一选优只能读取，不能用另一套
+    # 时长尺度重新计算，否则短视频版和剪辑版会被门槛成片误杀。
+    match_score: float = 0.0
 
     def __post_init__(self) -> None:
         self.has_words = any(line.words for line in self.lines)

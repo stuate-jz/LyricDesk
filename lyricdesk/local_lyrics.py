@@ -189,4 +189,5 @@ def find_local_doc(
         provider="local",
         track_key=track_key or str(path),
         has_words=any(line.words for line in lines),
+        match_score=1.0,
     )

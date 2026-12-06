@@ -473,4 +473,5 @@ def fetch_doc(
         provider=f"amll-{platform}",
         track_key=track_key or song_id,
         has_words=any(line.words for line in lines),
+        match_score=0.97,
     )

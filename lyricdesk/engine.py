@@ -29,7 +29,7 @@ from .titles import variant_speed
 
 
 class Engine(QObject):
-    FETCH_DEADLINE_SECONDS = 20.0
+    FETCH_DEADLINE_SECONDS = 8.0
     FETCH_WATCHDOG_SECONDS = 8.0
 
     lyricsChanged = Signal(object)
@@ -408,16 +408,6 @@ class Engine(QObject):
         )
 
         def worker() -> None:
-            def deliver_partial(result: Lyrics) -> None:
-                result.track_key = track_key or key
-                save_cached(
-                    title, artist, result, prefer, track_key, duration, speed
-                )
-                with self._lock:
-                    if token != self._token:
-                        return
-                self._deliver(result, complete=False)
-
             try:
                 result = fetch_enhanced(
                     title,
@@ -426,7 +416,6 @@ class Engine(QObject):
                     prefer=prefer,
                     track_key=track_key,
                     song_id=song_id,
-                    partial=deliver_partial,
                     lock=lock,
                 )
                 elapsed = time.monotonic() - started

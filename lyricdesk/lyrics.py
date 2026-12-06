@@ -9,7 +9,7 @@ import json
 import re
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,11 +44,14 @@ NE_HEADERS = {"User-Agent": UA, "Referer": "https://music.163.com/"}
 KG_HEADERS = {"User-Agent": UA, "Referer": "https://www.kugou.com/"}
 
 MISS_TTL = 60.0
-# 7：区分真实字级与普通 LRC 估算字级，避免选源误判
-CACHE_VERSION = 7
+# 8：旧缓存可能是“先到先得”的行级稿，升级后重新做一次统一选优
+CACHE_VERSION = 8
 TIMEOUT = 3.0
-# 行级歌词到手后，逐字增强最多再等这么久；超时不影响已经取得的正文。
-ENHANCEMENT_BUDGET = 7.5
+# 一次性收齐全部候选的硬预算；具备近乎满逐字且严格匹配时提前收工。
+ONE_SHOT_BUDGET = 5.0
+# 5.0 秒后只再收已在途请求的线程调度余量，不再让候选主导等待。
+# 验收硬上限 5.5 秒，这段时间用于避免恰好 5.01 秒到达的结果被判空。
+ONE_SHOT_GRACE = 0.45
 
 _SESSION = requests.Session()
 _SESSION.headers.update(QQ_HEADERS)
@@ -156,6 +159,7 @@ class Lyrics:
             artist=artist,
             provider=doc.provider,
             track_key=doc.track_key,
+            match_score=float(doc.match_score or 0.0),
             doc=doc,
         )
 
@@ -177,6 +181,7 @@ class Lyrics:
             source=self.source,
             provider=provider,
             track_key=self.track_key,
+            match_score=float(self.match_score or 0.0),
         )
         self.doc = doc
         self.provider = provider
@@ -479,6 +484,14 @@ def _qq_lyric_legacy(songmid: str) -> str | None:
 
 
 def search_lrclib(title: str, artist: str, duration: float) -> str | None:
+    entry = _search_lrclib_entry(title, artist, duration)
+    return entry[0] if entry is not None else None
+
+
+def _search_lrclib_entry(
+    title: str, artist: str, duration: float
+) -> tuple[str, float] | None:
+    """返回 LRCLIB 正文及其真实元数据匹配分。"""
     headers = {"User-Agent": "LyricDesk/1.0 (local desktop widget)"}
     try:
         response = requests.get(
@@ -492,9 +505,20 @@ def search_lrclib(title: str, artist: str, duration: float) -> str | None:
             timeout=TIMEOUT,
         )
         if response.status_code == 200:
-            synced = response.json().get("syncedLyrics")
+            item = response.json()
+            synced = item.get("syncedLyrics")
             if synced:
-                return synced
+                score = score_candidate(
+                    {
+                        "title": item.get("trackName") or title,
+                        "artist": item.get("artistName") or artist,
+                        "duration": item.get("duration") or duration,
+                    },
+                    title,
+                    artist,
+                    duration,
+                )
+                return str(synced), score
     except Exception:
         pass
     try:
@@ -506,10 +530,15 @@ def search_lrclib(title: str, artist: str, duration: float) -> str | None:
         )
         if response.status_code != 200:
             return None
+        best: tuple[str, float] | None = None
         for item in response.json()[:5]:
             synced = item.get("syncedLyrics")
             if synced:
-                return synced
+                score = score_candidate(item, title, artist, duration)
+                if best is None or score > best[1]:
+                    best = (str(synced), score)
+        if best is not None:
+            return best
     except Exception:
         pass
     return None
@@ -775,14 +804,12 @@ _PROVIDERS: tuple[tuple[str, str, callable, callable], ...] = (
     ("netease", "网易云", search_netease, fetch_netease_lyric),
 )
 
-GOOD_MATCH = 0.90   # 到这一步就不再看后面的源
 MIN_MATCH = 0.72    # 低于这个分数宁可不显示，避免同名翻唱/剪辑版串词
 
 # 歌词至少要覆盖到歌曲时长的这个比例，否则就换下一个候选。
 # 有些曲库的同名条目只有半首（试过一首 200 秒的歌歌词只到 59 秒，
 # 结果后半段一直停在最后一行不动），所以要按「覆盖度」再筛一遍。
 MIN_COVERAGE = 0.6
-MAX_CANDIDATE_TRIES = 4
 
 
 def _coverage(lines: list[LyricLine], duration: float) -> float:
@@ -818,72 +845,24 @@ def _lyric_log_fetch(
     _lyric_log(" ".join(parts))
 
 
-def _text_similarity(left: Lyrics, right: Lyrics) -> float:
-    a = "".join(normalize(line.text) for line in left.lines[:20])
-    b = "".join(normalize(line.text) for line in right.lines[:20])
-    return _ratio(a, b)
-
-
-def _duration_closeness(lyrics: Lyrics, duration: float) -> float:
-    candidate = float(lyrics.track_duration or 0.0)
-    if duration <= 5.0 or candidate <= 5.0:
-        return 0.7
-    return max(0.0, 1.0 - abs(candidate - duration) / max(duration, 1.0))
-
-
-def _select_document(
-    outcomes: list[tuple[float, Lyrics]], duration: float
-) -> Lyrics | None:
-    """在多个候选文档之间按时长、正文和行数做一次交叉校验。"""
-    if not outcomes:
+def rank_lyrics(lyrics: Lyrics, duration: float) -> float | None:
+    """通过防串歌门槛后返回 0..1 综合分；None 表示淘汰。"""
+    if float(lyrics.match_score or 0.0) < MIN_MATCH:
         return None
-    ranked = sorted(
-        outcomes,
-        key=lambda item: (
-            item[0] * (0.72 + 0.28 * _duration_closeness(item[1], duration)),
-            len(item[1].lines),
-        ),
-        reverse=True,
+    track_duration = float(lyrics.track_duration or 0.0)
+    if duration > 1.0 and track_duration > 1.0:
+        if abs(track_duration - duration) / duration > 0.08:
+            return None
+    coverage = _coverage(lyrics.lines, duration)
+    if coverage < MIN_COVERAGE:
+        return None
+    return (
+        0.40 * _real_word_ratio(lyrics)
+        + 0.18 * _word_boundary_fit(lyrics)
+        + 0.16 * coverage
+        + 0.14 * min(1.0, len(lyrics.lines) / 40.0)
+        + 0.12 * float(lyrics.match_score or 0.0)
     )
-    winner = ranked[0][1]
-    if len(ranked) < 2:
-        _lyric_log(
-            f"入选 provider={winner.provider or '-'} source={winner.source or '-'} "
-            f"lines={len(winner.lines)} duration={winner.track_duration:.1f} "
-            f"score={ranked[0][0]:.3f} reason=唯一通过时长与覆盖度校验"
-        )
-        return winner
-    runner_up = ranked[1][1]
-    similarity = _text_similarity(winner, runner_up)
-    first_gap = 0.0
-    if winner.lines and runner_up.lines:
-        first_gap = abs(winner.lines[0].time - runner_up.lines[0].time)
-    ratio = len(winner.lines) / max(1, len(runner_up.lines))
-
-    if first_gap > 5.0 or similarity < 0.60:
-        winner = max(
-            (winner, runner_up),
-            key=lambda item: _duration_closeness(item, duration),
-        )
-        reason = (
-            f"正文相似度 {similarity:.2f}，首行差 {first_gap:.1f}s，"
-            "按时长接近度选择"
-        )
-    elif ratio < 0.70 or ratio > 1.43:
-        winner = max((winner, runner_up), key=lambda item: len(item.lines))
-        reason = f"行数比 {ratio:.2f}，选择歌词更完整的一份"
-    else:
-        reason = f"正文相似度 {similarity:.2f}，综合分最高"
-
-    for weight, lyrics in ranked:
-        verdict = "入选" if lyrics is winner else "被拒"
-        _lyric_log(
-            f"{verdict} provider={lyrics.provider or '-'} "
-            f"source={lyrics.source or '-'} lines={len(lyrics.lines)} "
-            f"duration={lyrics.track_duration:.1f} score={weight:.3f} "
-            f"reason={reason if lyrics is winner else '综合校验未胜出'}"
-        )
-    return winner
 
 
 def _provider_of(key: str) -> tuple[str, callable]:
@@ -958,9 +937,9 @@ def _lyrics_for_lock(
         doc = netease_source.fetch_doc(song_id, track_key or song_id)
         if doc is None or not validate(doc, duration)[0]:
             return None
+        doc.match_score = 1.0
         result = Lyrics.from_doc(doc, title, artist)
         result.track_key = track_key
-        result.match_score = 1.0
         result.track_duration = duration
         return result
 
@@ -1002,8 +981,8 @@ def discover_candidates(
         except Exception:
             doc = None
         if doc is not None and validate(doc, duration)[0]:
+            doc.match_score = 1.0
             lyrics = Lyrics.from_doc(doc, title, artist)
-            lyrics.match_score = 1.0
             lyrics.track_duration = duration
             entries.append(
                 (
@@ -1057,6 +1036,9 @@ def discover_candidates(
         )
         if signature in seen:
             continue
+        score = rank_lyrics(lyrics, duration)
+        if score is None:
+            continue
         seen.add(signature)
         results.append(
             {
@@ -1068,6 +1050,7 @@ def discover_candidates(
                 "lines": len(lyrics.lines),
                 "first": lyrics.lines[0].text if lyrics.lines else "",
                 "lyrics": lyrics,
+                "rank": score,
                 "lock": {
                     "provider": key,
                     "title": candidate.get("title") or title,
@@ -1084,195 +1067,320 @@ def discover_candidates(
                 },
             }
         )
-        if len(results) >= limit:
-            break
-    return results
+    results.sort(key=lambda item: item["rank"], reverse=True)
+    return results[:limit]
 
 
-def fetch(
-    title: str, artist: str, duration: float = 0.0, prefer: str = ""
-) -> Lyrics:
-    """按「歌名 + 歌手」在多个曲库中找最合适的一首，取回带时间轴的歌词。
+def _ranked_candidates(
+    candidates: list[Lyrics], duration: float
+) -> list[tuple[float, Lyrics]]:
+    ranked: list[tuple[float, Lyrics]] = []
+    for lyrics in candidates:
+        score = rank_lyrics(lyrics, duration)
+        if score is None:
+            _lyric_log(
+                f"淘汰 provider={lyrics.provider or '-'} "
+                f"source={lyrics.source or '-'} lines={len(lyrics.lines)} "
+                f"words={lyrics.real_word_lines} "
+                f"match={float(lyrics.match_score or 0.0):.3f} "
+                f"coverage={_coverage(lyrics.lines, duration):.0%} "
+                "reason=未过匹配/时长/覆盖门槛"
+            )
+            continue
+        ranked.append((score, lyrics))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked
 
-    prefer 是优先使用的曲库 key（qq / kugou / netease）——
-    用户在放哪个播放器，就先试它自己家的曲库。
 
-    视频平台的标题常带 `_哔哩哔哩_bilibili` / `【4K修复】` 这类噪声，
-    搜曲库之前先洗一遍；歌曲 key（settings.song_offsets）仍用原始标题，不受影响。
-    """
+def fetch_candidates(
+    title: str,
+    artist: str,
+    duration: float = 0.0,
+    prefer: str = "",
+    song_id: str = "",
+    track_key: str = "",
+    budget: float = ONE_SHOT_BUDGET,
+) -> list[Lyrics]:
+    """并行收齐各源候选；到硬预算或满足提前收工条件即返回。"""
     title = clean_title(title) or (title or "")
     artist = clean_title(artist) or (artist or "")
     variant = is_variant_title(title)
+    if not title:
+        return []
 
-    queries = []
+    from . import amll, netease_yrc
+    from .lyricdoc import validate
+    from .local_lyrics import find_local_doc
+    from .sources import kugou as kugou_source
+    from .sources import netease as netease_source
+
+    queries: list[str] = []
     if artist:
         queries.append(f"{title} {artist}".strip())
     if title:
         queries.append(title)
+    queries = list(dict.fromkeys(query for query in queries if query))
 
     providers = list(_PROVIDERS)
-    if prefer:
-        providers = [item for item in providers if item[0] == prefer] + [
-            item for item in providers if item[0] != prefer
-        ]
     if variant:
-        # 变速 / remix 等版本只能相信正在播放的平台；跨库原版一定会错位。
         providers = [item for item in providers if item[0] == prefer][:1]
         if not providers:
             _lyric_log(
                 f"被拒 title={title!r} reason=版本标题但没有同平台歌词源"
             )
-            return Lyrics(lines=[], source="", title=title, artist=artist)
+            return []
 
-    def best_of(key: str, search) -> tuple[float, str, dict] | None:
-        """并发试两个关键词；遇到 HTTP 错误立即放弃该曲库。"""
-        workers = min(2, len(queries))
-        executor = ThreadPoolExecutor(
-            max_workers=max(1, workers), thread_name_prefix=f"lyric-{key}"
-        )
-        futures = {
-            executor.submit(search, query): query
-            for query in queries
-        }
-        try:
-            primary = next(iter(futures))
-            try:
-                candidates = primary.result()
-            except requests.HTTPError:
-                return None
-            except Exception:  # noqa: BLE001
-                candidates = []
-            if candidates:
-                local: tuple[float, str, dict] | None = None
-                for candidate in candidates:
-                    score = score_candidate(candidate, title, artist, duration)
-                    if local is None or score > local[0]:
-                        local = (score, key, candidate)
-                return local
-
-            # 优先关键词为空或失败时，另一个已并发启动的关键词就是兜底。
-            for future in futures:
-                if future is primary:
-                    continue
-                try:
-                    candidates = future.result()
-                except requests.HTTPError:
-                    return None
-                except Exception:  # noqa: BLE001
-                    continue
-                if not candidates:
-                    continue
-                local: tuple[float, str, dict] | None = None
-                for candidate in candidates:
-                    score = score_candidate(candidate, title, artist, duration)
-                    if local is None or score > local[0]:
-                        local = (score, key, candidate)
-                return local
+    def search_task(
+        key: str,
+        search,
+        query: str,
+        try_krc: bool = False,
+    ) -> Lyrics | None:
+        candidates = search(query)
+        best: tuple[float, dict] | None = None
+        for candidate in candidates or []:
+            score = score_candidate(candidate, title, artist, duration)
+            if best is None or score > best[0]:
+                best = (score, candidate)
+        if best is None or best[0] <= 0.0:
             return None
-        finally:
-            for future in futures:
-                future.cancel()
-            executor.shutdown(wait=False, cancel_futures=True)
+        if try_krc and key == "kugou":
+            doc = kugou_source.fetch_doc_from_search_candidate(
+                best[1],
+                title,
+                artist,
+                duration,
+                track_key or f"{title}|{artist}",
+                best[0],
+            )
+            if doc is not None and validate(doc, duration)[0]:
+                result = Lyrics.from_doc(doc, title, artist)
+                result.track_key = track_key or f"{title}|{artist}"
+                result.track_duration = float(duration or 0.0)
+                return result
+        outcome = _try_candidate((best[0], key, best[1]), title, artist, duration)
+        return outcome[1] if outcome is not None else None
 
-    pool: list[tuple[float, str, dict]] = []
-    attempted: set[str] = set()
+    def doc_task(factory, *, forced_score: float | None = None) -> Lyrics | None:
+        doc = factory()
+        if doc is None or not validate(doc, duration)[0]:
+            return None
+        if forced_score is not None:
+            doc.match_score = float(forced_score)
+        result = Lyrics.from_doc(doc, title, artist)
+        result.track_key = track_key or f"{title}|{artist}"
+        result.track_duration = float(duration or 0.0)
+        return result
+
+    def netease_native() -> Lyrics | None:
+        doc = None
+        try:
+            doc = netease_yrc.get(song_id)
+        except Exception:  # noqa: BLE001
+            doc = None
+        if doc is None:
+            doc = netease_source.fetch_doc(song_id, track_key or song_id)
+        if doc is None or not validate(doc, duration)[0]:
+            return None
+        doc.match_score = 1.0
+        result = Lyrics.from_doc(doc, title, artist)
+        result.track_key = track_key or song_id
+        result.track_duration = float(duration or 0.0)
+        return result
+
+    def lrclib_task() -> Lyrics | None:
+        entry = _search_lrclib_entry(title, artist, duration)
+        if entry is None:
+            return None
+        raw, score = entry
+        lines = parse_lrc(raw, title, duration, artist)
+        if not lines:
+            return None
+        result = Lyrics(
+            lines=lines,
+            source="LRCLIB",
+            title=title,
+            artist=artist,
+            provider="lrclib",
+            track_key=track_key or f"{title}|{artist}",
+            match_score=float(score),
+            track_duration=float(duration or 0.0),
+        )
+        result.to_doc()
+        return result
+
+    started = time.monotonic()
+    deadline = started + max(0.05, float(budget)) + ONE_SHOT_GRACE
+    tasks: dict[str, tuple] = {}
+    for key, _label, search, _resolver in providers:
+        for index, query in enumerate(queries):
+            suffix = "full" if index == 0 else "title"
+            tasks[f"search:{key}:{suffix}"] = (
+                search_task,
+                key,
+                search,
+                query,
+                key == "kugou" and index == 0,
+            )
+
+    platform = {"netease": "ncm", "qq": "qq"}.get(prefer, "ncm")
+    trusted_id = bool(song_id and prefer in ("netease", "qq"))
+    if not variant or prefer == "kugou":
+        tasks["krc"] = (
+            doc_task,
+            lambda: kugou_source.fetch_doc(
+                title,
+                artist,
+                duration,
+                track_key or f"{title}|{artist}",
+            ),
+        )
+    if not variant or prefer in ("netease", "qq"):
+        tasks["amll"] = (
+            doc_task,
+            lambda: amll.fetch_doc(
+                platform,
+                title,
+                artist,
+                duration,
+                track_key or f"{title}|{artist}",
+                known_id=song_id,
+                trusted_id=trusted_id,
+            ),
+        )
+    if prefer == "netease" and song_id:
+        tasks["netease-native"] = (netease_native,)
+    if not variant:
+        tasks["local"] = (
+            doc_task,
+            lambda: find_local_doc(
+                title,
+                artist,
+                duration,
+                track_key or f"{title}|{artist}",
+            ),
+        )
+        tasks["lrclib"] = (lrclib_task,)
+
     executor = ThreadPoolExecutor(
-        max_workers=max(1, min(3, len(providers))),
-        thread_name_prefix="lyric-provider",
+        max_workers=max(1, len(tasks)),
+        thread_name_prefix="lyric-one-shot",
     )
     futures = {
-        executor.submit(best_of, key, search): key
-        for key, _label, search, _resolver in providers
+        executor.submit(*task): name
+        for name, task in tasks.items()
     }
+    pending = set(futures)
+    candidates: list[Lyrics] = []
+    seen: set[tuple] = set()
+    stop_reason = "all-finished"
+
+    def ready(candidate: Lyrics) -> bool:
+        return (
+            candidate.real_word_lines > 0
+            and float(candidate.match_score or 0.0) >= 0.95
+            and _real_word_ratio(candidate) >= 0.90
+            and _coverage(candidate.lines, duration) >= MIN_COVERAGE
+        )
+
     try:
-        for future in as_completed(futures):
-            key = futures[future]
-            attempted.add(key)
-            try:
-                local = future.result()
-            except Exception:  # noqa: BLE001
-                continue
-            if local is None:
-                continue
-            score, _entry_key, candidate = local
-            if score <= 0.0:
-                _lyric_log(
-                    f"被拒 provider={key} title={candidate.get('title')!r} "
-                    f"duration={float(candidate.get('duration') or 0):.1f} "
-                    f"reason=时长比例超过 8%"
-                )
-                continue
-            pool.append(local)
-            # 标题、歌手和时长都几乎完全一致时直接采用该平台；其余源
-            # 会留在后台跑完本轮，不阻塞当前取词。
-            if score >= 0.98:
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                stop_reason = "budget"
                 break
-            if len(pool) >= 2:
+            done, pending = wait(
+                pending,
+                timeout=remaining,
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                continue
+            for future in done:
+                name = futures[future]
+                elapsed = time.monotonic() - started
+                try:
+                    candidate = future.result()
+                    error = ""
+                except Exception as exc:  # noqa: BLE001
+                    candidate = None
+                    error = f" error={type(exc).__name__}: {exc}"
+                if candidate is None or not candidate.lines:
+                    _lyric_log(
+                        f"链路={name} elapsed={elapsed:.2f}s hit=no{error}"
+                    )
+                    continue
+                signature = (
+                    candidate.provider,
+                    candidate.source,
+                    normalize(candidate.title),
+                    int(round(candidate.track_duration or duration or 0.0)),
+                    len(candidate.lines),
+                    round(candidate.lines[0].time, 2),
+                    normalize(candidate.lines[0].text),
+                )
+                _lyric_log(
+                    f"链路={name} elapsed={elapsed:.2f}s hit=yes "
+                    f"lines={len(candidate.lines)} "
+                    f"words={candidate.real_word_lines} "
+                    f"match={float(candidate.match_score or 0.0):.3f}"
+                )
+                if signature not in seen:
+                    seen.add(signature)
+                    candidates.append(candidate)
+            if any(ready(candidate) for candidate in candidates):
+                stop_reason = "early"
                 break
     finally:
-        for future in futures:
-            future.cancel()
+        if pending:
+            for future in pending:
+                future.cancel()
+                name = futures[future]
+                _lyric_log(
+                    f"链路={name} elapsed={time.monotonic() - started:.2f}s "
+                    f"hit=no cut={stop_reason}"
+                )
         executor.shutdown(wait=False, cancel_futures=True)
 
-    pool.sort(key=lambda item: -item[0])
-    # 分数太低的直接不要，宁可不显示
-    pool = [item for item in pool if item[0] >= MIN_MATCH]
+    _lyric_log(
+        f"收工 track={track_key or f'{title}|{artist}'} "
+        f"elapsed={time.monotonic() - started:.2f}s candidates={len(candidates)} "
+        f"reason={stop_reason}"
+    )
+    return candidates
 
-    outcomes: list[tuple[float, Lyrics]] = []
-    best_effort: tuple[float, Lyrics] | None = None
-    tried = 0
-    for entry in pool:
-        if tried >= MAX_CANDIDATE_TRIES:
-            break
-        tried += 1
-        outcome = _try_candidate(entry, title, artist, duration)
-        if outcome is None:
-            continue
-        weight, lyrics = outcome
-        coverage = _coverage(lyrics.lines, duration)
-        if coverage >= MIN_COVERAGE:
-            outcomes.append((weight, lyrics))
-            continue
-        # 歌词明显不全（或者根本不是这首歌），先记着，继续看别的源
-        if best_effort is None or weight > best_effort[0]:
-            best_effort = (weight, lyrics)
 
-    # 只有当前候选覆盖不全时才回头试没跑完的源，避免正常命中后继续串行等待。
-    if not outcomes:
-        for key, _label, search, _resolver in providers:
-            if key in attempted:
-                continue
-            local = best_of(key, search)
-            if local is None or local[0] < MIN_MATCH:
-                continue
-            outcome = _try_candidate(local, title, artist, duration)
-            if outcome is None:
-                continue
-            weight, lyrics = outcome
-            if _coverage(lyrics.lines, duration) >= MIN_COVERAGE:
-                outcomes.append((weight, lyrics))
-                continue
-            if best_effort is None or weight > best_effort[0]:
-                best_effort = (weight, lyrics)
-
-    chosen = _select_document(outcomes, duration)
-    if chosen is not None:
-        return chosen
-    if best_effort is not None:
+def fetch(
+    title: str, artist: str, duration: float = 0.0, prefer: str = ""
+) -> Lyrics:
+    """兼容调用：取一次性候选，并按统一评分选一份。"""
+    cleaned_title = clean_title(title) or (title or "")
+    cleaned_artist = clean_title(artist) or (artist or "")
+    candidates = fetch_candidates(
+        cleaned_title,
+        cleaned_artist,
+        duration,
+        prefer,
+    )
+    ranked = _ranked_candidates(candidates, duration)
+    if ranked:
+        score, winner = ranked[0]
         _lyric_log(
-            f"入选 provider={best_effort[1].provider or '-'} "
-            f"reason=所有候选覆盖不足，使用最佳尽力候选"
+            f"入选 provider={winner.provider or '-'} source={winner.source or '-'} "
+            f"lines={len(winner.lines)} words={winner.real_word_lines} "
+            f"match={float(winner.match_score or 0.0):.3f} "
+            f"rank={score:.3f} reason=一次性候选综合评分"
         )
-        return best_effort[1]
-
-    raw = search_lrclib(title, artist, duration)
-    lines = parse_lrc(raw or "", title, duration, artist)
-    if lines:
-        _lyric_log(f"入选 provider=lrclib lines={len(lines)} reason=曲库无结果")
-        return Lyrics(lines=lines, source="LRCLIB", title=title, artist=artist)
-
-    _lyric_log(f"被拒 title={title!r} reason=没有通过时长与内容校验的候选")
-    return Lyrics(lines=[], source="", title=title, artist=artist)
+        return winner
+    _lyric_log(
+        f"被拒 title={cleaned_title!r} reason=没有通过统一评分的候选"
+    )
+    return Lyrics(
+        lines=[],
+        source="",
+        title=cleaned_title,
+        artist=cleaned_artist,
+    )
 
 
 def _real_word_ratio(lyrics: Lyrics) -> float:
@@ -1295,51 +1403,6 @@ def _word_boundary_fit(lyrics: Lyrics) -> float:
     return good / max(1, checked)
 
 
-def _word_density(lyrics: Lyrics) -> float:
-    values = [
-        len([word for word in line.words if word.text.strip()])
-        for line in lyrics.lines
-        if line.has_real_words
-    ]
-    if not values:
-        return 0.0
-    # 只用于两个都已有真实字级时间的源之间打破平局。把常见 5–30 字
-    # 映射到 0–1，避免极长一行仅靠字多而胜出。
-    median = sorted(values)[len(values) // 2]
-    return min(1.0, median / 30.0)
-
-
-def _select_real_word_source(candidates: list[Lyrics], duration: float) -> Lyrics | None:
-    usable = [item for item in candidates if item.lines and item.real_word_lines]
-    if not usable:
-        return None
-    return max(
-        usable,
-        key=lambda item: (
-            _real_word_ratio(item),
-            _word_boundary_fit(item),
-            _coverage(item.lines, duration),
-            _word_density(item),
-            len(item.lines),
-        ),
-    )
-
-
-def _lyrics_from_doc(
-    doc: LyricDoc,
-    title: str,
-    artist: str,
-    duration: float,
-    track_key: str,
-    score: float,
-) -> Lyrics:
-    result = Lyrics.from_doc(doc, title, artist)
-    result.track_key = track_key
-    result.match_score = score
-    result.track_duration = float(duration or 0.0)
-    return result
-
-
 def fetch_enhanced(
     title: str,
     artist: str,
@@ -1347,27 +1410,11 @@ def fetch_enhanced(
     prefer: str = "",
     track_key: str = "",
     song_id: str = "",
-    partial=None,
     lock: dict | None = None,
 ) -> Lyrics:
-    """优先用播放器自己的曲库 ID/逐字源，再回落到严格跨库匹配。
-
-    ID 和逐字源都只认公开接口；任一环节失败都不影响行级歌词。
-    """
-    started = time.monotonic()
-    from . import amll
-    from . import netease_yrc
-    from .lyricdoc import validate
-    from .local_lyrics import find_local_doc
-    from .sources import kugou as kugou_source
-    from .sources import netease as netease_source
-
+    """收齐全部候选后统一选优，整个请求只交付一次。"""
     cleaned_title = clean_title(title) or title
     cleaned_artist = clean_title(artist) or artist
-    variant = is_variant_title(title)
-    actual_duration = float(duration or 0.0)
-    base_result: Lyrics | None = None
-    real_candidates: list[Lyrics] = []
 
     if isinstance(lock, dict) and lock:
         try:
@@ -1383,192 +1430,37 @@ def fetch_enhanced(
             )
             return locked
 
-    if prefer == "netease" and song_id:
-        try:
-            doc = netease_yrc.get(song_id)
-            if doc is None:
-                doc = netease_source.fetch_doc(song_id, track_key or song_id)
-            if doc is not None and validate(doc, duration)[0]:
-                base_result = _lyrics_from_doc(
-                    doc,
-                    cleaned_title,
-                    cleaned_artist,
-                    duration,
-                    track_key or song_id,
-                    1.0,
-                )
-                actual_duration = float(duration or base_result.track_duration or 0.0)
-                if base_result.real_word_lines:
-                    real_candidates.append(base_result)
-        except Exception:  # noqa: BLE001
-            pass
-
-    krc_executor: ThreadPoolExecutor | None = None
-    krc_future = None
-    if not (base_result is not None and base_result.real_word_lines):
-        krc_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="lyric-krc"
-        )
-        krc_future = krc_executor.submit(
-            kugou_source.fetch_doc,
-            cleaned_title,
-            cleaned_artist,
-            duration,
-            track_key or f"{cleaned_title}|{cleaned_artist}",
-        )
-
-    def stop_krc() -> None:
-        if krc_executor is not None:
-            krc_executor.shutdown(wait=False, cancel_futures=True)
-
-    if base_result is None:
-        try:
-            base_result = fetch(title, artist, duration, prefer)
-        except Exception:
-            stop_krc()
-            raise
-        if variant and not base_result.lines:
-            stop_krc()
-            _lyric_log(
-                f"被拒 title={title!r} reason=变速/remix 未取得同平台版本歌词"
-            )
-            return Lyrics(
-                lines=[],
-                source="",
-                title=cleaned_title,
-                artist=cleaned_artist,
-            )
-        base_result.track_key = track_key
-        base_result.to_doc()
-        actual_duration = float(
-            duration or base_result.track_duration or 0.0
-        )
-
-    if partial is not None and base_result.lines:
-        try:
-            partial(base_result)
-        except Exception:  # noqa: BLE001
-            pass
-
-    if base_result.real_word_lines:
-        real_candidates.append(base_result)
-
-    # 本地歌词先于网络增强；只有标题、歌手和唯一文件三项都满足才使用。
-    if not real_candidates:
-        try:
-            local_doc = find_local_doc(
-                cleaned_title,
-                cleaned_artist,
-                actual_duration,
-                track_key or f"{cleaned_title}|{cleaned_artist}",
-            )
-            if local_doc is not None and validate(local_doc, actual_duration)[0]:
-                local_result = _lyrics_from_doc(
-                    local_doc,
-                    cleaned_title,
-                    cleaned_artist,
-                    actual_duration,
-                    track_key,
-                    0.98,
-                )
-                if local_result.real_word_lines:
-                    real_candidates.append(local_result)
-                elif not base_result.lines or not base_result.real_word_lines:
-                    # 同一版本的本机文件通常比跨库同名歌词更可靠；普通 LRC
-                    # 虽然只有估算字级，也应在没有真实字级时替换网络估算稿。
-                    base_result = local_result
-        except Exception:  # noqa: BLE001
-            pass
-
-    if not real_candidates and krc_future is not None:
-        # 有行级歌词但只有估算字级时，取回与主搜索并行加载的 KRC。
-        try:
-            remaining = max(
-                0.05,
-                ENHANCEMENT_BUDGET - (time.monotonic() - started),
-            )
-            doc = krc_future.result(timeout=remaining)
-            if doc is not None and validate(doc, actual_duration)[0]:
-                enhanced = _lyrics_from_doc(
-                    doc,
-                    cleaned_title,
-                    cleaned_artist,
-                    actual_duration,
-                    track_key,
-                    max(float(base_result.match_score), 0.9),
-                )
-                real_candidates.append(enhanced)
-        except TimeoutError:
-            _lyric_log(
-                f"逐字增强超时 title={cleaned_title!r} "
-                f"budget={ENHANCEMENT_BUDGET:.1f}s reason=保留已取得行级歌词"
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            stop_krc()
-    elif krc_executor is not None:
-        stop_krc()
-
-    if (not real_candidates or not base_result.real_word_lines) and cleaned_artist:
-        # AMLL 是人工逐词打轴。标题和至少一位歌手必须严格相等；
-        # 播放器原生 ID 只在自己对应的平台信任。
-        platform = {"netease": "ncm", "qq": "qq"}.get(prefer, "ncm")
-        trusted_id = bool(song_id and prefer in ("netease", "qq"))
-        remaining = ENHANCEMENT_BUDGET - (time.monotonic() - started)
-        if remaining > 0.05:
-            amll_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="lyric-amll"
-            )
-            amll_future = amll_executor.submit(
-                amll.fetch_doc,
-                platform,
-                cleaned_title,
-                cleaned_artist,
-                actual_duration,
-                track_key or f"{cleaned_title}|{cleaned_artist}",
-                known_id=song_id,
-                trusted_id=trusted_id,
-            )
-            try:
-                doc = amll_future.result(timeout=remaining)
-                if doc is not None and validate(doc, actual_duration)[0]:
-                    amll_result = _lyrics_from_doc(
-                        doc,
-                        cleaned_title,
-                        cleaned_artist,
-                        actual_duration,
-                        track_key,
-                        0.97,
-                    )
-                    if amll_result.real_word_lines:
-                        real_candidates.append(amll_result)
-            except TimeoutError:
-                _lyric_log(
-                    f"AMLL增强超时 title={cleaned_title!r} "
-                    f"budget={ENHANCEMENT_BUDGET:.1f}s reason=保留已取得歌词"
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
-                amll_executor.shutdown(wait=False, cancel_futures=True)
-
-    chosen = _select_real_word_source(real_candidates, actual_duration)
-    if chosen is not None:
+    candidates = fetch_candidates(
+        cleaned_title,
+        cleaned_artist,
+        duration,
+        prefer=prefer,
+        song_id=song_id,
+        track_key=track_key,
+    )
+    for candidate in candidates:
+        candidate.track_key = track_key or candidate.track_key
+    ranked = _ranked_candidates(candidates, duration)
+    result = Lyrics(
+        lines=[],
+        source="",
+        title=cleaned_title,
+        artist=cleaned_artist,
+        track_key=track_key,
+    )
+    if ranked:
+        score, chosen = ranked[0]
         _lyric_log(
             f"入选 provider={chosen.provider or '-'} track={track_key} "
             f"lines={len(chosen.lines)} words={chosen.real_word_lines} "
             f"coverage={_real_word_ratio(chosen):.0%} "
             f"boundary={_word_boundary_fit(chosen):.2f} "
-            "reason=真实字级多源选优"
+            f"match={float(chosen.match_score or 0.0):.3f} "
+            f"rank={score:.3f} reason=一次性候选综合评分"
         )
-        return chosen
-
-    if base_result.lines:
-        return base_result
-    if partial is not None:
-        try:
-            partial(base_result)
-        except Exception:  # noqa: BLE001
-            pass
-    return base_result
+        result = chosen
+    else:
+        _lyric_log(
+            f"被拒 title={cleaned_title!r} reason=没有通过统一评分的候选"
+        )
+    return result

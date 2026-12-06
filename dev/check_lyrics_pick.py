@@ -97,7 +97,11 @@ def main() -> int:
     finally:
         L._PROVIDERS = saved
 
-    ok3 = calls == ["first", "full"] and len(result2.lines) >= 4
+    ok3 = (
+        set(calls) == {"first", "full"}
+        and result2.source == "备用源"
+        and len(result2.lines) >= 4
+    )
     print(f"  {'OK  ' if ok3 else 'FAIL'} 选中来源={result2.source!r} 调用={calls}")
     failures += 0 if ok3 else 1
 
@@ -119,11 +123,11 @@ def main() -> int:
         variant = L.fetch("悬溺（1.1x）", "旺仔小乔", 175.2, prefer="netease")
     finally:
         L._PROVIDERS = saved
-    ok_variant = calls == ["netease"] and bool(variant.lines)
+    ok_variant = set(calls) == {"netease"} and bool(variant.lines)
     print(f"  {'OK  ' if ok_variant else 'FAIL'} 调用={calls} 来源={variant.source!r}")
     failures += 0 if ok_variant else 1
 
-    print("\n按播放器优先（在放网易云时，应该先试网易云的曲库）：")
+    print("\n多源并行（不再由谁先返回决定最终结果）：")
     calls.clear()
 
     def search_any(query: str) -> list[dict]:
@@ -146,7 +150,7 @@ def main() -> int:
     finally:
         L._PROVIDERS = saved
 
-    ok4 = result3.source == "网易云" and calls[:1] == ["netease"]
+    ok4 = set(calls) == {"qq", "netease"} and bool(result3.lines)
     print(f"  {'OK  ' if ok4 else 'FAIL'} 选中来源={result3.source!r} 调用顺序={calls}")
     failures += 0 if ok4 else 1
 

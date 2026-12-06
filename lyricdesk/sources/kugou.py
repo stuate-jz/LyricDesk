@@ -9,6 +9,7 @@ import re
 import time
 import unicodedata
 import zlib
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import requests
 
@@ -58,7 +59,9 @@ def _artist_matches(candidate: str, wanted: str) -> bool:
     return any(_normalize(part) == target for part in parts) or _similar(candidate, wanted) >= 0.75
 
 
-def _catalog(title: str, artist: str, duration: float) -> dict | None:
+def _catalog(
+    title: str, artist: str, duration: float
+) -> tuple[float, dict] | None:
     query = f"{title} {artist}".strip()
     response = requests.get(
         CATALOG_URL,
@@ -84,7 +87,56 @@ def _catalog(title: str, artist: str, duration: float) -> dict | None:
         score = name_score * 0.7 + max(0.0, 1.0 - delta / 15.0) * 0.3
         ranked.append((score, item))
     ranked.sort(key=lambda item: -item[0])
-    return ranked[0][1] if ranked else None
+    return ranked[0] if ranked else None
+
+
+def _direct_search(
+    title: str, artist: str, duration: float
+) -> list[tuple[float, dict]]:
+    """KRC 搜索端可直接按歌名、歌手与时长找到歌词，少一次目录请求。"""
+    keyword = f"{title} - {artist}".strip(" -")
+    response = requests.get(
+        SEARCH_URL,
+        params={
+            "ver": 1,
+            "man": "yes",
+            "client": "mobi",
+            "keyword": keyword,
+            "duration": max(0, int(duration * 1000)),
+        },
+        headers=UA,
+        timeout=TIMEOUT,
+    )
+    response.raise_for_status()
+    ranked: list[tuple[float, dict]] = []
+    for item in response.json().get("candidates") or []:
+        raw_name = str(item.get("song") or "")
+        raw_singer = str(item.get("singer") or "")
+        item_duration = float(item.get("duration") or 0.0) / 1000.0
+        if not item.get("id") or not item.get("accesskey"):
+            continue
+        name = raw_name
+        singer = raw_singer
+        name_score = _similar(name, title)
+        artist_matches = _artist_matches(singer, artist)
+        swapped_name = _similar(raw_singer, title)
+        swapped_artist = _artist_matches(raw_name, artist)
+        if swapped_name > name_score and swapped_artist:
+            name, singer = raw_singer, raw_name
+            name_score, artist_matches = swapped_name, swapped_artist
+        if name_score < 0.88 or not artist_matches:
+            continue
+        delta = (
+            abs(item_duration - duration)
+            if duration > 0 and item_duration > 0
+            else 0.0
+        )
+        if duration > 0 and item_duration > 0 and delta > 8.0:
+            continue
+        score = name_score * 0.7 + max(0.0, 1.0 - delta / 15.0) * 0.3
+        ranked.append((score, item))
+    ranked.sort(key=lambda item: -item[0])
+    return ranked
 
 
 def _krc_candidate(hash_value: str, duration_ms: int, keyword: str) -> dict | None:
@@ -137,6 +189,33 @@ def _download(candidate: dict) -> str | None:
         return None
     body = bytes(value ^ XOR_KEY[index % 16] for index, value in enumerate(raw[4:]))
     return zlib.decompress(body).decode("utf-8", "replace")
+
+
+def fetch_doc_from_search_candidate(
+    candidate: dict,
+    title: str,
+    artist: str,
+    duration: float,
+    track_key: str,
+    match_score: float,
+) -> LyricDoc | None:
+    """复用普通搜索已拿到的 hash，直接换 KRC，避免重复目录请求。"""
+    extra = candidate.get("extra") or {}
+    hash_value = str(extra.get("hash") or "")
+    if not hash_value:
+        return None
+    krc = _krc_candidate(
+        hash_value,
+        int(float(candidate.get("duration") or duration or 0.0) * 1000),
+        f"{title} - {artist}".strip(" -"),
+    )
+    if krc is None:
+        return None
+    text = _download(krc)
+    doc = parse_krc(text or "", track_key=track_key)
+    if doc is not None:
+        doc.match_score = float(match_score)
+    return doc
 
 
 def _language_tracks(text: str) -> tuple[list[str], list[str]]:
@@ -245,10 +324,21 @@ def fetch_doc(
     failure_key = f"{_normalize(title)}|{_normalize(artist)}|{int(duration or 0)}"
     if time.monotonic() < _FAILED_UNTIL.get(failure_key, 0.0):
         return None
-    try:
-        catalog = _catalog(title, artist, duration)
-        if catalog is None:
+
+    def from_direct() -> LyricDoc | None:
+        for match_score, candidate in _direct_search(title, artist, duration)[:3]:
+            text = _download(candidate)
+            doc = parse_krc(text or "", track_key=track_key)
+            if doc is not None:
+                doc.match_score = float(match_score)
+                return doc
+        return None
+
+    def from_catalog() -> LyricDoc | None:
+        catalog_entry = _catalog(title, artist, duration)
+        if catalog_entry is None:
             return None
+        match_score, catalog = catalog_entry
         keyword = f"{catalog.get('songname') or title} - {catalog.get('singername') or artist}"
         candidate = _krc_candidate(
             str(catalog.get("hash") or ""),
@@ -258,7 +348,41 @@ def fetch_doc(
         if candidate is None:
             return None
         text = _download(candidate)
-        return parse_krc(text or "", track_key=track_key)
+        doc = parse_krc(text or "", track_key=track_key)
+        if doc is not None:
+            doc.match_score = float(match_score)
+        return doc
+
+    try:
+        # 两条 KRC 发现链路竞速：直接搜索通常少一次请求，旧目录链路
+        # 在别名/UGC 场景更稳；哪个先返回有效 KRC 就用哪个。
+        executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="lyric-krc-source",
+        )
+        futures = {
+            executor.submit(from_direct),
+            executor.submit(from_catalog),
+        }
+        try:
+            while futures:
+                done, futures = wait(
+                    futures,
+                    return_when=FIRST_COMPLETED,
+                )
+                for future in done:
+                    try:
+                        doc = future.result()
+                    except Exception:
+                        doc = None
+                    if doc is not None:
+                        for pending in futures:
+                            pending.cancel()
+                        return doc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        _FAILED_UNTIL[failure_key] = time.monotonic() + FAIL_RETRY_SECONDS
+        return None
     except Exception:
         _FAILED_UNTIL[failure_key] = time.monotonic() + FAIL_RETRY_SECONDS
         return None
